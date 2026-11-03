@@ -11,6 +11,7 @@ const { WebClient, LogLevel } = require("@slack/web-api");
 const Notification = require("./Database/notification.model");
 const { getAllNotification, deleteNotification } = require("./Controller/notification.controller");
 const { emailPusher } = require("./Controller/email.controller");
+const { registerJob, stopAllJobs } = require("./Scheduler/jobRegistry");
 
 const port = 2025;
 const app = express();
@@ -20,7 +21,7 @@ app.use(bodyParser.json());
 
 app.use(cors({
   origin: ['https://dashboardnotification.web.app', "http://localhost:5173"],
-  methods: ['GET', 'POST', 'OPTIONS'],
+  methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
 }));
 
 app.get("/all-notification", getAllNotification);
@@ -319,11 +320,61 @@ function isTokenRequest(message, body) {
   return false;
 }
 
+// ---- Multi-topic support ----
+// FCM v1 accepts a single `topic`, or a `condition` combining up to 5 topics.
+const MAX_TOPICS_PER_CONDITION = 5;
+const TOPIC_NAME_REGEX = /^[a-zA-Z0-9\-_.~%]+$/;
+
+function normalizeTopics(rawTopics) {
+  if (rawTopics === undefined || rawTopics === null || rawTopics === "") return [];
+  const list = Array.isArray(rawTopics) ? rawTopics : String(rawTopics).split(",");
+  const cleaned = list
+    .map((t) => String(t).trim().replace(/^\/topics\//, ""))
+    .filter((t) => t.length > 0);
+  return [...new Set(cleaned)];
+}
+
+// Turns `topics` (from the body or message) into `message.topic` or `message.condition`.
+// Returns { message, topics } or throws an Error with a user-facing message.
+function applyTopicsToMessage(message, bodyTopics) {
+  if (!message || typeof message !== "object") return { message, topics: [] };
+
+  const msg = { ...message };
+  const raw = bodyTopics !== undefined ? bodyTopics : msg.topics;
+  delete msg.topics;
+
+  const topics = normalizeTopics(raw);
+  if (topics.length === 0) {
+    return { message: msg, topics: msg.topic ? [msg.topic] : [] };
+  }
+
+  const invalid = topics.filter((t) => !TOPIC_NAME_REGEX.test(t));
+  if (invalid.length > 0) {
+    throw new Error(`Invalid topic name(s): ${invalid.join(", ")}`);
+  }
+  if (topics.length > MAX_TOPICS_PER_CONDITION) {
+    throw new Error(`You can select at most ${MAX_TOPICS_PER_CONDITION} topics per notification.`);
+  }
+  if (msg.token) {
+    throw new Error("Send either a token or topics, not both.");
+  }
+
+  delete msg.topic;
+  delete msg.condition;
+  if (topics.length === 1) {
+    msg.topic = topics[0];
+  } else {
+    // OR: every device subscribed to at least one topic gets it once.
+    msg.condition = topics.map((t) => `'${t}' in topics`).join(" || ");
+  }
+  return { message: msg, topics };
+}
+
 async function Scheduler(cronString, project, projectid, message, timezone, isTokenOverride) {
   const isToken = isTokenOverride !== undefined ? Boolean(isTokenOverride) : isTokenRequest(message);
   const tag = isToken ? "[test]:" : "[Server]:";
   const url = `https://fcm.googleapis.com/v1/projects/${projectid}/messages:send`;
-  node_cron.schedule(
+  return node_cron.schedule(
     cronString,
     async () => {
       try {
@@ -365,11 +416,19 @@ async function Scheduler(cronString, project, projectid, message, timezone, isTo
 
 
 app.get('/', (req, res) => {
-  res.status(200).send('TimeZone Notification Server developed and CI/CDed by Harshit Joshi !!!');
+  res.status(200).send('TimeZone Notification Server developed and CI/CDed by Harshit Joshi !!! V0.1');
 });
 
 app.post("/notification-Scheduler", async (req, res) => {
-  const { message, projectid, scheduler, timezone, project, week } = req.body;
+  const { projectid, scheduler, timezone, project, week } = req.body;
+
+  let message;
+  let topics;
+  try {
+    ({ message, topics } = applyTopicsToMessage(req.body.message, req.body.topics));
+  } catch (error) {
+    return res.status(400).json({ error: error.message, message: error.message });
+  }
 
   const cronString = `0 ${scheduler?.minute ?? '*'} ${scheduler?.hour ?? '*'} ${scheduler?.day ?? '*'} ${scheduler?.month ?? '*'} ${scheduler?.week ?? '*'}`;
 
@@ -385,9 +444,10 @@ app.post("/notification-Scheduler", async (req, res) => {
   }
 
   // Store in DB if week = true
+  let savedNotification = null;
   if (week === true || week === "true") {
     try {
-      await new Notification({
+      savedNotification = await new Notification({
         projectid,
         project,
         timezone,
@@ -403,17 +463,18 @@ app.post("/notification-Scheduler", async (req, res) => {
   const tag = isToken ? "[test]:" : "[Server]:";
 
   // 🔥 Start scheduler immediately
-  await Scheduler(cronString, project, projectid, message, timezone, isToken);
+  const task = await Scheduler(cronString, project, projectid, message, timezone, isToken);
+  if (savedNotification) registerJob(savedNotification._id, task);
 
   await sendSlackMessage(
     "C092NBGSRLY",
-    `${tag}  Scheduled *${project}* `
+    `${tag}  Scheduled *${project}*${topics.length ? ` for topic(s): ${topics.join(", ")}` : ""}`
   );
 
   res.status(200).json({
     status: 200,
     message: "Scheduler started",
-    data: { cronString, project, timezone },
+    data: { cronString, project, timezone, topics, condition: message?.condition },
   });
 });
 
@@ -423,32 +484,85 @@ app.listen(port, async () => {
   console.log(`⚡️ \x1b[43m [server]: Server is Fired Up at http://localhost:${port} \x1b[0m`);
 });
 
-(async function init() {
-
-  console.log("🚀 Restoring saved cron jobs...");
-
+// Schedules every weekly notification stored in MongoDB. Returns how many were loaded.
+async function loadWeeklyJobsFromDb() {
   const all = await Notification.find();
 
-  all.forEach((n) => {
+  for (const n of all) {
     let parsedMessage = n.message;
 
     if (typeof parsedMessage === "string") {
       try {
         parsedMessage = JSON.parse(parsedMessage);
       } catch (e) {
-        console.error("❌ Failed to parse message JSON from DB");
+        console.error(`❌ Failed to parse message JSON from DB for ${n._id}`);
       }
     }
 
-    Scheduler(
+    const task = await Scheduler(
       n.cronString,
       n.project,
       n.projectid,
       parsedMessage,
       n.timezone
     );
-  });
+    registerJob(n._id, task);
+  }
 
-  console.log(`📌 Restored ${all.length} cron jobs`);
+  return all.length;
+}
 
+// Soft reset: stop every running cron job (weekly + one-time) and reload weekly ones from MongoDB.
+let isResetting = false;
+app.post("/restart-notifications", async (req, res) => {
+  if (isResetting) {
+    return res.status(409).json({ error: "A reset is already in progress. Try again in a moment." });
+  }
+  isResetting = true;
+
+  try {
+    const stopped = stopAllJobs();
+    console.log(`🔄 Reset: stopped ${stopped} cron jobs`);
+
+    const restored = await loadWeeklyJobsFromDb();
+    console.log(`📌 Reset: restored ${restored} weekly cron jobs`);
+
+    await sendSlackMessage(
+      "C092NBGSRLY",
+      `[Server]: 🔄 Notifications reset — stopped ${stopped} job(s), restored ${restored} weekly job(s) from DB`
+    );
+
+    return res.status(200).json({
+      message: "Notifications reset successfully",
+      stopped,
+      restored,
+    });
+  } catch (error) {
+    console.error("❌ Reset failed:", error);
+    await sendSlackMessage("C092NBGSRLY", `[Server]: ❌ Notification reset failed: ${error.message}`);
+    return res.status(500).json({ error: "Reset failed", details: error.message });
+  } finally {
+    isResetting = false;
+  }
+});
+
+(async function init() {
+  console.log("🚀 Restoring saved cron jobs...");
+  const startedAt = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+
+  try {
+    const restored = await loadWeeklyJobsFromDb();
+    console.log(`📌 Restored ${restored} cron jobs`);
+
+    await sendSlackMessage(
+      "C092NBGSRLY",
+      `[Server]: 🚀 Notification server restarted at ${startedAt} IST — restored ${restored} weekly job(s) from DB`
+    );
+  } catch (error) {
+    console.error("❌ Failed to restore cron jobs on startup:", error);
+    await sendSlackMessage(
+      "C092NBGSRLY",
+      `[Server]: ⚠️ Notification server restarted at ${startedAt} IST but failed to restore weekly jobs: ${error.message}`
+    );
+  }
 })();
